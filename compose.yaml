@@ -1,0 +1,120 @@
+x-app: &app
+  image: ${KEYRAFT_APP_IMAGE:-keyraft:local}
+  pull_policy: never
+  cpus: 0.35
+  mem_limit: 112m
+  pids_limit: 64
+  networks: [lab]
+  environment:
+    KEYRAFT_A_DSN: postgres://keyraft:local_lab_pw@source:5432/keyraft?sslmode=disable
+    KEYRAFT_B_DSN: postgres://keyraft:local_lab_pw@target:5432/keyraft?sslmode=disable
+    KEYRAFT_AMQP: amqp://keyraft:local_lab_pw@broker:5672/
+    KEYRAFT_OPERATOR_TOKEN: ${KEYRAFT_OPERATOR_TOKEN:-keyraft-local-operator}
+    KEYRAFT_QUEUE: keyraft.projection
+    KEYRAFT_URL: http://gateway:8080
+    GOMAXPROCS: 2
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-postgres: &postgres
+  image: ${KEYRAFT_POSTGRES_IMAGE:-postgres:16-alpine}
+  environment:
+    POSTGRES_DB: keyraft
+    POSTGRES_USER: keyraft
+    POSTGRES_PASSWORD: local_lab_pw
+  command: [postgres, -c, max_connections=64, -c, shared_buffers=32MB, -c, log_lock_waits=on]
+  networks: [lab]
+  cpus: 0.60
+  mem_limit: 256m
+  pids_limit: 96
+  healthcheck:
+    test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U keyraft -d keyraft']
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+x-check: &check
+  image: ${KEYRAFT_CLIENT_IMAGE:-python:3.12-alpine}
+  entrypoint: [python3, -B, /work/verify/scenario.py]
+  volumes: ['./verify:/work/verify:ro']
+  profiles: [verify]
+  networks: [lab]
+  environment:
+    KEYRAFT_URL: http://gateway:8080
+    KEYRAFT_OPERATOR_TOKEN: ${KEYRAFT_OPERATOR_TOKEN:-keyraft-local-operator}
+  cpus: 0.20
+  mem_limit: 72m
+  pids_limit: 40
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  source:
+    <<: *postgres
+    volumes: ['source_db:/var/lib/postgresql/data']
+  target:
+    <<: *postgres
+    volumes: ['target_db:/var/lib/postgresql/data']
+  broker:
+    image: ${KEYRAFT_BROKER_IMAGE:-rabbitmq:3.13-alpine}
+    environment:
+      RABBITMQ_DEFAULT_USER: keyraft
+      RABBITMQ_DEFAULT_PASS: local_lab_pw
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '+S 2:2 +A 2'
+    volumes: ['broker_data:/var/lib/rabbitmq']
+    networks: [lab]
+    cpus: 0.70
+    mem_limit: 384m
+    pids_limit: 128
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_port_connectivity]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+  init:
+    <<: *app
+    command: [init]
+    depends_on:
+      source: {condition: service_healthy}
+      target: {condition: service_healthy}
+      broker: {condition: service_healthy}
+  gateway:
+    <<: *app
+    command: [serve]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, /bin/keyraft, ready]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+  publish:
+    <<: *app
+    command: [publish]
+    depends_on:
+      init: {condition: service_completed_successfully}
+  consume:
+    <<: *app
+    command: [consume]
+    depends_on:
+      init: {condition: service_completed_successfully}
+  writer-a:
+    <<: *check
+    command: [writer, client-a, '66449']
+  writer-b:
+    <<: *check
+    command: [writer, client-b, '167771']
+  reader:
+    <<: *check
+    command: [reader]
+  check:
+    <<: *check
+    command: [moves]
+
+networks:
+  lab:
+    internal: true
+volumes:
+  source_db: {}
+  target_db: {}
+  broker_data: {}
