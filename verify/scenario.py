@@ -256,6 +256,73 @@ def moves():
     print("finished rebalance", second["id"], third["id"])
 
 
+def fallback():
+    api = Client("fallback")
+    plan = move(api, 130, 140, "b")
+    copy_check(api, plan)
+    retry_action(api, plan, "cutover")
+    probes = iter(range(100000))
+
+    def refused(tag):
+        code, _ = api.call("POST", "/v1/records", {
+            "client": "controller", "request": f"probe-{tag}-{next(probes)}",
+            "changes": [{"key": 95, "value": tag}]}, expected=(200, 500))
+        return code == 500
+
+    print("FAULT inject", flush=True)
+    until(lambda: refused("arm"))
+    # The old home refuses writes; the new owner keeps accepting the range.
+    batch = write(api, "controller", "fallback-batch", [
+        {"key": 131, "value": "kept-1"},
+        {"key": 132, "value": "gone"},
+        {"key": 135, "value": "kept-2"}])
+    update = write(api, "controller", "fallback-update", [{"key": 131, "value": "kept-1b"}])
+    write(api, "controller", "fallback-delete", [{"key": 132, "delete": True}])
+    # Accepted receipts stay readable.
+    again = api.get("/v1/receipts/controller/fallback-batch")
+    assert again["first"] == batch["first"] and again["last"] == batch["last"], again
+    # Current reads still come from the target.
+    def served():
+        page = api.get("/v1/records", start=130, end=140, limit=20)
+        rows = {row["key"]: row["value"] for row in page["rows"]}
+        if rows.get(131) == "kept-1b" and rows.get(135) == "kept-2" and 132 not in rows:
+            return page
+    until(served)
+    # Rollback is explicitly blocked while the old home is behind.
+    def lagging():
+        ready = api.get(f"/v1/admin/moves/{plan['id']}/readiness")
+        if ready["mirror_pending"] > 0:
+            return ready
+    ready = until(lagging)
+    revert = next(a for a in ready["actions"] if a["name"] == "revert")
+    assert not revert["ready"] and revert["blockers"], ready
+    code, denied = api.call("POST", f"/v1/admin/moves/{plan['id']}/revert", expected=(503,))
+    assert denied["error"]["code"] == "sequence_pending", denied
+    print("FAULT heal", flush=True)
+    until(lambda: not refused("healed"))
+    # The original range is backfilled in accepted order, then rollback opens.
+    def caught_up():
+        ready = api.get(f"/v1/admin/moves/{plan['id']}/readiness")
+        return ready["mirror_pending"] == 0 and ready
+    until(caught_up)
+    reverted = retry_action(api, plan, "revert")
+    assert reverted["phase"] == "reverted", reverted
+    # The same batch is fully visible back on the original home.
+    def back():
+        page = api.get("/v1/records", start=130, end=140, limit=20)
+        rows = {row["key"]: row["value"] for row in page["rows"]}
+        if rows.get(131) == "kept-1b" and rows.get(135) == "kept-2" and 132 not in rows:
+            return page
+    page = until(back)
+    assert [part["owner"]["site"] for part in page["view"]["parts"]] == ["a"], page
+    snap = view(api, 130, 140, update["last"])
+    audited(api, snap)
+    release(api, snap)
+    done = cleanup(api, plan)
+    assert done["placement_dropped"], done
+    print("fallback window", plan["id"], batch["first"], batch["last"], flush=True)
+
+
 def final():
     api = Client("final")
     last = status(api)["committed"]
@@ -282,4 +349,4 @@ if __name__ == "__main__":
     if cmd == "writer":
         writer(sys.argv[2], int(sys.argv[3]))
     else:
-        {"reader": reader, "backlog": backlog, "moves": moves, "final": final}[cmd]()
+        {"reader": reader, "backlog": backlog, "moves": moves, "fallback": fallback, "final": final}[cmd]()

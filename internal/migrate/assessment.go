@@ -16,6 +16,7 @@ type Readiness struct {
 	Projection      *physical.Progress         `json:"projection,omitempty"`
 	SourceFootprint *physical.VersionFootprint `json:"source_footprint,omitempty"`
 	TargetFootprint *physical.VersionFootprint `json:"target_footprint,omitempty"`
+	MirrorPending   int64                      `json:"mirror_pending"`
 	OriginalPins    int64                      `json:"original_pins"`
 	TargetPins      int64                      `json:"target_pins"`
 	Actions         []ActionState              `json:"actions"`
@@ -66,6 +67,12 @@ func (s Service) Assess(ctx context.Context, id int64) (Readiness, error) {
 	if err != nil {
 		return Readiness{}, err
 	}
+	if move.Source.Site == domain.SiteA {
+		r.MirrorPending, err = catalog.MirrorPending(ctx, tx, move.Source.ID)
+		if err != nil {
+			return Readiness{}, err
+		}
+	}
 	projection, err := physical.Checkpoint(ctx, s.Physical.B)
 	if err == nil {
 		r.Projection = &projection
@@ -112,6 +119,9 @@ func (r *Readiness) possibleActions() {
 		var blockers []string
 		if m.Source.Site == domain.SiteB {
 			blockers = r.lag(r.CurrentSequence)
+		} else if r.MirrorPending > 0 {
+			blockers = append(blockers,
+				fmt.Sprintf("original placement is catching up: %d mirrored versions pending", r.MirrorPending))
 		}
 		r.add("revert", blockers...)
 	case domain.Finalized, domain.Reverted:

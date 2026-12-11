@@ -127,6 +127,21 @@ func (s Service) needProjection(ctx context.Context, fence int64) error {
 	return nil
 }
 
+// needMirror blocks a rollback until every version mirrored to the original
+// home after cutover has been replayed from the catalog backlog, so the
+// reverted placement serves the same committed batches as the target did.
+func needMirror(ctx context.Context, q physical.Queryer, placementID int64) error {
+	pending, err := catalog.MirrorPending(ctx, q, placementID)
+	if err != nil {
+		return domain.WrapFault("projection_unavailable", "mirror backlog is unavailable", err)
+	}
+	if pending > 0 {
+		return domain.NewFault("sequence_pending",
+			fmt.Sprintf("original placement is catching up: %d mirrored versions pending", pending))
+	}
+	return nil
+}
+
 func (s Service) UpdateRoute(ctx context.Context, id int64, action string) (domain.Move, error) {
 	p, err := s.lock(ctx, id)
 	if err != nil {
@@ -154,6 +169,13 @@ func (s Service) UpdateRoute(ctx context.Context, id int64, action string) (doma
 		if p.move.Phase != domain.Cutover {
 			return domain.Move{}, domain.NewFault("phase_conflict", "publish the migration before finishing")
 		}
+		if p.move.Source.Site == domain.SiteA {
+			// Closing the rollback window retires the original home; pending
+			// mirror versions would replay into a placement being cleaned up.
+			if err := catalog.DiscardMirror(ctx, p.tx, p.move.Source.ID); err != nil {
+				return domain.Move{}, err
+			}
+		}
 		p.move.Phase = domain.Finalized
 		p.move.RetireFence = p.state.Committed
 	case "revert":
@@ -168,6 +190,8 @@ func (s Service) UpdateRoute(ctx context.Context, id int64, action string) (doma
 				if err := s.needProjection(ctx, p.state.Committed); err != nil {
 					return domain.Move{}, err
 				}
+			} else if err := needMirror(ctx, p.tx, p.move.Source.ID); err != nil {
+				return domain.Move{}, err
 			}
 			if err := replace(ctx, &p, p.move.Target, p.move.Source, domain.Reverted); err != nil {
 				return domain.Move{}, err

@@ -7,6 +7,7 @@ KeyRaft is a small PostgreSQL-backed registry with stable integer keys. Its orig
 - PostgreSQL A commits the logical version, applicable A projections and an outbox transaction. RabbitMQ delivers each confirmed batch, including batches with no B mutations. A separate consumer applies the destination versions and its checkpoint atomically in PostgreSQL B.
 - Each range view pins the route and an inclusive commit sequence. It reads versions from the two physical stores. A view touching a B-owned interval uses B's applied checkpoint. Use `minimum_sequence` to require a write receipt's sequence. HTTP 503 with `sequence_pending` means the minimum is temporarily unavailable.
 - A migration cycles through `copying`, `copied`, `verified` and `cutover`. Before finish, either revert or continue forwarding live changes to both copies. Cleanup is separate, waits for overlapping pinned views, and drops an empty range partition when its entire placement is retired. Partial retirement deletes only the requested keys. PostgreSQL can reuse space after vacuuming.
+- After cutover, versions mirrored to the original home are replayed from a catalog backlog in commit order. A temporarily refusing old home cannot block commits on the new owner, and accepted receipts stay readable. Rollback answers `sequence_pending` until the backlog drains; readiness reports the depth as `mirror_pending`. Finishing the move closes the rollback window and discards whatever is still queued.
 
 ## Launch the isolated topology
 
@@ -16,7 +17,7 @@ The Compose project uses two independent PostgreSQL containers, RabbitMQ, gatewa
 COMPOSE_PROJECT_NAME=keyraft-smoke sh verify/run.sh
 ```
 
-This builds both Go commands and runs the Go static and unit checks in Docker. It then starts two writer containers from separate seeds, plus a reader. It observes a broker backlog before starting the consumer. Writes overlap copying, cutover, revert and a later partial move back. The script checks snapshots, interval boundaries and physical locations. It records direct PostgreSQL and RabbitMQ outputs. Set `KEYRAFT_KEEP_PROJECT=1` for an interactive inspection afterward.
+This builds both Go commands and runs the Go static and unit checks in Docker. It then starts two writer containers from separate seeds, plus a reader. It observes a broker backlog before starting the consumer. Writes overlap copying, cutover, revert and a later partial move back. A later stage refuses writes on the original home after cutover, keeps writing through the target while rollback stays blocked, then heals, lets the backlog drain and reverts onto the backfilled range. The script checks snapshots, interval boundaries and physical locations. It records direct PostgreSQL and RabbitMQ outputs. Set `KEYRAFT_KEEP_PROJECT=1` for an interactive inspection afterward.
 
 Run the same scenario against independently resolved images by setting `KEYRAFT_GO_IMAGE`, `KEYRAFT_POSTGRES_IMAGE`, `KEYRAFT_BROKER_IMAGE` and `KEYRAFT_CLIENT_IMAGE`. Set `KEYRAFT_GOPROXY` for a Go proxy reachable by the build container.
 

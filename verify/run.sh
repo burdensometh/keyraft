@@ -44,6 +44,35 @@ for client in writer-a writer-b reader; do
  test -n "$(compose ps --status running -q "$client")" || { echo "$client stopped during migration" >&2; exit 1; }
 done
 compose stop writer-a writer-b reader
+fault_log="$(mktemp -t keyraft-fallback.XXXXXX)"
+compose run --rm --no-deps check fallback >"$fault_log" 2>&1 &
+fallback_pid=$!
+await_fault() {
+ for _ in $(seq 1 300); do
+  if grep -q "FAULT $1" "$fault_log" 2>/dev/null; then return 0; fi
+  kill -0 "$fallback_pid" 2>/dev/null || return 1
+  sleep 0.2
+ done
+ return 1
+}
+heal_fault() {
+ compose exec -T source psql -v ON_ERROR_STOP=1 -U keyraft -d keyraft -c \
+  "ALTER TABLE keyraft_legacy DROP CONSTRAINT IF EXISTS keyraft_refuse_writes"
+}
+await_fault inject || { echo "fallback scenario stopped before the fault window" >&2; exit 1; }
+compose exec -T source psql -v ON_ERROR_STOP=1 -U keyraft -d keyraft -c \
+ "ALTER TABLE keyraft_legacy ADD CONSTRAINT keyraft_refuse_writes CHECK (false) NOT VALID"
+if ! await_fault heal; then
+ echo "fallback scenario stopped inside the fault window" >&2
+ heal_fault || true
+ exit 1
+fi
+if ! heal_fault || ! wait "$fallback_pid"; then
+ cat "$fault_log" >&2 || true
+ exit 1
+fi
+cat "$fault_log"
+rm -f "$fault_log"
 compose run --rm --no-deps check final
 compose exec -T source psql -v ON_ERROR_STOP=1 -U keyraft -d keyraft -c "SELECT site, current_database(), pg_postmaster_start_time() FROM keyraft_site"
 compose exec -T target psql -v ON_ERROR_STOP=1 -U keyraft -d keyraft -c "SELECT site, current_database(), pg_postmaster_start_time() FROM keyraft_site"

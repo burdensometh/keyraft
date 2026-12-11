@@ -41,6 +41,19 @@ CREATE TABLE IF NOT EXISTS keyraft_outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON keyraft_outbox(first_sequence) WHERE published_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS keyraft_mirror_backlog (
+ sequence bigint PRIMARY KEY CHECK(sequence > 0),
+ placement_id bigint NOT NULL CHECK(placement_id > 0),
+ placement jsonb NOT NULL,
+ record_key bigint NOT NULL CHECK(record_key >= 0 AND record_key < 1000000000),
+ revision bigint NOT NULL CHECK(revision > 0),
+ value text NOT NULL,
+ deleted boolean NOT NULL,
+ recorded_at timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS mirror_backlog_placement ON keyraft_mirror_backlog(placement_id);
+
 CREATE SEQUENCE IF NOT EXISTS keyraft_placement_ids AS bigint START WITH 2;
 
 CREATE TABLE IF NOT EXISTS keyraft_moves (

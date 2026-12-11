@@ -109,6 +109,12 @@ func (w *batchWriter) apply(ctx context.Context, change domain.Change, seq int64
 			evt.Targets = append(evt.Targets, placement)
 			continue
 		}
+		if w.deferred(placement) {
+			if err := catalog.EnqueueMirror(ctx, w.tx, placement, version); err != nil {
+				return domain.Event{}, fmt.Errorf("defer old home mirror %d: %w", placement.ID, err)
+			}
+			continue
+		}
 		if placement.Legacy && !w.bucketReady {
 			if err := physical.PrepareBucket(ctx, w.tx, w.time); err != nil {
 				return domain.Event{}, err
@@ -120,4 +126,13 @@ func (w *batchWriter) apply(ctx context.Context, change domain.Change, seq int64
 		}
 	}
 	return evt, nil
+}
+
+// deferred reports whether the placement is the original home of a cut-over
+// migration. Those mirror versions are replayed from the catalog backlog in
+// commit order, so a temporarily refusing old home cannot block commits on
+// the new owner. Site B placements have already been routed to the
+// projection stream by the time this is consulted.
+func (w *batchWriter) deferred(p domain.Placement) bool {
+	return w.move != nil && w.move.Phase == domain.Cutover && p.ID == w.move.Source.ID
 }

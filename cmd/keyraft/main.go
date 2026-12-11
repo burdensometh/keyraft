@@ -140,6 +140,12 @@ func run(ctx context.Context, log *slog.Logger, args []string) error {
 				log.Error("lease collector stopped", "error", err)
 			}
 		}()
+		drainer := registry.MirrorDrainer{Service: reg, Interval: 250 * time.Millisecond, Batch: 256, Log: log}
+		go func() {
+			if err := drainer.Run(ctx); err != nil {
+				log.Error("mirror drainer stopped", "error", err)
+			}
+		}()
 		return serve(ctx, log, c.Address, api.Handler())
 	default:
 		w := delivery.Worker{Broker: broker, Catalog: control, Physical: stores, Log: log}
